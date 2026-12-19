@@ -66,7 +66,88 @@ async function doUnjail(guild, target, officer) {
     return { embed };
 }
 
+// --- ROBLOX GROUP (Open Cloud) ---
+const fs = require('fs');
+const path = require('path');
+const ROBLOX_API_KEY = process.env.ROBLOX_API_KEY;
+const GROUP_FILE = path.join(process.env.DATA_DIR || __dirname, 'groups.json');
+
+function loadGroups() {
+    try { return JSON.parse(fs.readFileSync(GROUP_FILE, 'utf8')); } catch { return {}; }
+}
+function getGroupId(guildId) {
+    return loadGroups()[guildId] || process.env.ROBLOX_GROUP_ID || null;
+}
+function saveGroupId(guildId, groupId) {
+    const g = loadGroups();
+    g[guildId] = groupId;
+    fs.writeFileSync(GROUP_FILE, JSON.stringify(g, null, 2));
+}
+
+async function rbx(url, options = {}) {
+    const res = await fetch(url, {
+        ...options,
+        headers: { 'x-api-key': ROBLOX_API_KEY, 'Content-Type': 'application/json', ...(options.headers || {}) }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Roblox ${res.status}: ${data.message || data.errors?.[0]?.message || 'error'}`);
+    return data;
+}
+
+async function getRobloxUserId(username) {
+    if (/^\d+$/.test(username)) return username;
+    const res = await fetch('https://users.roblox.com/v1/usernames/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernames: [username], excludeBannedUsers: false })
+    });
+    const data = await res.json();
+    return data.data?.[0]?.id ? String(data.data[0].id) : null;
+}
+
+async function doSetRank(guildId, username, rankInput) {
+    if (!ROBLOX_API_KEY) return { error: '❌ Variabel `ROBLOX_API_KEY` belum diset di bot.' };
+    const groupId = getGroupId(guildId);
+    if (!groupId) return { error: '❌ Group ID belum diatur. Pakai `/setgroupid` dulu.' };
+    try {
+        const userId = await getRobloxUserId(username);
+        if (!userId) return { error: `❌ User Roblox **${username}** tidak ditemukan.` };
+
+        const { groupRoles = [] } = await rbx(`https://apis.roblox.com/cloud/v2/groups/${groupId}/roles?maxPageSize=100`);
+        const q = rankInput.trim().toLowerCase();
+        const role = groupRoles.find(r => String(r.rank) === q) || groupRoles.find(r => (r.displayName || '').toLowerCase() === q);
+        if (!role) {
+            const list = groupRoles.map(r => `${r.rank} = ${r.displayName}`).join('\n');
+            return { error: `❌ Rank **${rankInput}** tidak ada di grup.\n${list}`.slice(0, 1900) };
+        }
+
+        const { groupMemberships = [] } = await rbx(
+            `https://apis.roblox.com/cloud/v2/groups/${groupId}/memberships?maxPageSize=1&filter=${encodeURIComponent(`user == 'users/${userId}'`)}`
+        );
+        const membership = groupMemberships[0];
+        if (!membership) return { error: `❌ **${username}** bukan member grup ${groupId}.` };
+
+        await rbx(`https://apis.roblox.com/cloud/v2/${membership.path}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ role: `groups/${groupId}/roles/${role.id}` })
+        });
+        return { ok: `✅ Rank **${username}** diubah ke **${role.displayName}** (${role.rank}).` };
+    } catch (err) {
+        console.error(err);
+        return { error: `❌ Gagal ubah rank. ${err.message}` };
+    }
+}
+
 const slashCommands = [
+    new SlashCommandBuilder().setName('setgroupid').setDescription('Atur Group ID Roblox untuk /setrank')
+        .addStringOption(o => o.setName('id').setDescription('Group ID Roblox').setRequired(true))
+        .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
+        .setDMPermission(false),
+    new SlashCommandBuilder().setName('setrank').setDescription('Ubah rank member di grup Roblox')
+        .addStringOption(o => o.setName('username').setDescription('Username atau ID Roblox').setRequired(true))
+        .addStringOption(o => o.setName('rank').setDescription('Nama atau nomor rank').setRequired(true))
+        .setDefaultMemberPermissions(PermissionsBitField.Flags.ManageRoles)
+        .setDMPermission(false),
     new SlashCommandBuilder().setName('jail').setDescription('Masukkan member ke penjara')
         .addUserOption(o => o.setName('user').setDescription('Member yang dipenjara').setRequired(true))
         .addStringOption(o => o.setName('alasan').setDescription('Alasan'))
@@ -99,6 +180,20 @@ client.on('interactionCreate', async (interaction) => {
     if (!interaction.isChatInputCommand() || !interaction.guild) return;
     if (!interaction.memberPermissions.has(PermissionsBitField.Flags.ManageRoles)) {
         return interaction.reply({ content: '❌ Kamu butuh izin Manage Roles.', ephemeral: true });
+    }
+    if (interaction.commandName === 'setgroupid') {
+        if (!interaction.memberPermissions.has(PermissionsBitField.Flags.Administrator)) {
+            return interaction.reply({ content: '❌ Hanya Administrator yang bisa mengatur Group ID.', ephemeral: true });
+        }
+        const id = interaction.options.getString('id').trim();
+        if (!/^\d+$/.test(id)) return interaction.reply({ content: '❌ Group ID harus angka.', ephemeral: true });
+        saveGroupId(interaction.guild.id, id);
+        return interaction.reply(`✅ Group ID diatur ke **${id}**.`);
+    }
+    if (interaction.commandName === 'setrank') {
+        await interaction.deferReply();
+        const r = await doSetRank(interaction.guild.id, interaction.options.getString('username'), interaction.options.getString('rank'));
+        return interaction.editReply(r.error || r.ok);
     }
     const target = interaction.options.getMember('user');
     if (!target) return interaction.reply({ content: '❌ Member tidak ditemukan di server.', ephemeral: true });
